@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -300,6 +301,7 @@ func (c *Config) LoadData(dataSources ...any) (err error) {
 
 			if sm, ok := ds.(map[string]any); ok {
 				widenTypedMaps(c.data, sm)
+				ds = c.widenTypedSlices(c.data, sm)
 			}
 			if err := mergo.Merge(&c.data, ds, c.opts.MergeOptions...); err != nil {
 				return errorx.WithStack(err)
@@ -596,6 +598,7 @@ func (c *Config) loadDataMap(data map[string]any) (err error) {
 		c.data = data
 	} else {
 		widenTypedMaps(c.data, data)
+		data = c.widenTypedSlices(c.data, data)
 		// again ... will merge data
 		err = mergo.Merge(&c.data, data, c.opts.MergeOptions...)
 	}
@@ -626,6 +629,73 @@ func widenTypedMaps(dst, src map[string]any) {
 		}
 		widenTypedMaps(dstMap, srcMap)
 	}
+}
+
+// widenTypedSlices converts a typed slice (eg: []string from INI) to []any if the other
+// side has a []any (eg: from YAML) at the same key. mergo returns an error on such a pair.
+// Two different typed slices are left as is, so mergo still reports them.
+//
+// src may be owned by the caller, so it is never changed: a copy is returned if needed.
+func (c *Config) widenTypedSlices(dst, src map[string]any) map[string]any {
+	mc := &mergo.Config{}
+	for _, opt := range c.opts.MergeOptions {
+		opt(mc)
+	}
+
+	// the slice types are not compared by mergo
+	if !mc.AppendSlice && !(mc.Overwrite && mc.TypeCheck) {
+		return src
+	}
+
+	src, _ = widenSlices(dst, src)
+	return src
+}
+
+func widenSlices(dst, src map[string]any) (map[string]any, bool) {
+	out, copied := src, false
+	replace := func(key string, val any) {
+		if !copied {
+			out, copied = maps.Clone(src), true
+		}
+		out[key] = val
+	}
+
+	for key, val := range src {
+		if srcMap, ok := val.(map[string]any); ok {
+			if dstMap, ok := dst[key].(map[string]any); ok {
+				if newMap, changed := widenSlices(dstMap, srcMap); changed {
+					replace(key, newMap)
+				}
+			}
+			continue
+		}
+
+		_, srcAny := val.([]any)
+		_, dstAny := dst[key].([]any)
+		if srcAny && !dstAny {
+			if arr, ok := toAnySlice(dst[key]); ok {
+				dst[key] = arr
+			}
+		} else if dstAny && !srcAny {
+			if arr, ok := toAnySlice(val); ok {
+				replace(key, arr)
+			}
+		}
+	}
+	return out, copied
+}
+
+func toAnySlice(val any) ([]any, bool) {
+	rv := reflect.ValueOf(val)
+	if rv.Kind() != reflect.Slice {
+		return nil, false
+	}
+
+	arr := make([]any, rv.Len())
+	for i := range arr {
+		arr[i] = rv.Index(i).Interface()
+	}
+	return arr, true
 }
 
 // parse config source code to Config.
